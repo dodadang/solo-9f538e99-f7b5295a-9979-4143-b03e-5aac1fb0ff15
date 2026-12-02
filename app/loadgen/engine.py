@@ -9,10 +9,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from statistics import fmean
 
 import httpx
 
@@ -27,15 +27,34 @@ def _r(value: float | None, ndigits: int = 3) -> float | None:
     return round(value, ndigits) if value is not None else None
 
 
-def _stats(values: list[float]) -> dict | None:
-    if not values:
-        return None
-    return {
-        "count": len(values),
-        "min": round(min(values), 3),
-        "avg": round(fmean(values), 3),
-        "max": round(max(values), 3),
-    }
+class _Accumulator:
+    """单个时延指标的增量统计：count / sum / min / max，取值 O(1)。"""
+
+    __slots__ = ("count", "total", "low", "high")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.total = 0.0
+        self.low = float("inf")
+        self.high = 0.0
+
+    def add(self, value: float) -> None:
+        self.count += 1
+        self.total += value
+        if value < self.low:
+            self.low = value
+        if value > self.high:
+            self.high = value
+
+    def snapshot(self) -> dict | None:
+        if not self.count:
+            return None
+        return {
+            "count": self.count,
+            "min": round(self.low, 3),
+            "avg": round(self.total / self.count, 3),
+            "max": round(self.high, 3),
+        }
 
 
 class SlotPool:
@@ -47,9 +66,10 @@ class SlotPool:
         self.peak = 0
         self._cond = asyncio.Condition()
 
-    def _take(self) -> None:
+    def _take(self) -> int:
         self.in_use += 1
         self.peak = max(self.peak, self.in_use)
+        return self.in_use
 
     def try_acquire_now(self) -> bool:
         """到点立即抢名额：有空位就占，没有就返回 False。"""
@@ -130,7 +150,12 @@ class RequestRecord:
 
 
 class Run:
-    """一次压测：调度循环 + 全部请求记录。"""
+    """一次压测：调度循环 + 全部请求记录。
+
+    汇总在发起时就按计划数初始化（未发计划一律计入 pending），之后每次状态
+    变更都在 ``_lock`` 内同步更新计数与增量时延统计。读取汇总时在同一把锁下
+    取快照，因此计数与时延统计永远取自同一时点，且耗时与明细条数无关。
+    """
 
     def __init__(self, config: RunConfig) -> None:
         self.id = uuid.uuid4().hex[:12]
@@ -144,7 +169,30 @@ class Run:
         self.finished_at: datetime | None = None
         self.scheduler_done = False
         self.records: list[RequestRecord] = []
-        self._start_mono = 0.0
+        # 汇总计数：发起即初始化，尚未到点的计划一律计入 pending
+        self._lock = threading.RLock()
+        self._counts = {
+            "pending": self.planned_count,
+            "in_flight": 0,
+            "success": 0,
+            "timeout": 0,
+            "error": 0,
+            "missed": 0,
+        }
+        self._peak_in_flight = 0
+        self._latency = _Accumulator()
+        self._wait = _Accumulator()
+        # 计划时刻在发起时即全部排定，新建回执与明细查询立刻可用；
+        # status 均为 pending，起跑时再按实际起点重算墙钟/单调钟时刻。
+        self.records = [
+            RequestRecord(
+                seq=i,
+                planned_offset=i * self.interval,
+                planned_at=self.created_at + timedelta(seconds=i * self.interval),
+                planned_mono=i * self.interval,
+            )
+            for i in range(self.planned_count)
+        ]
         # 硬超时兜底：防止目标永不响应导致名额永不归还
         self.hard_timeout = config.http_timeout_seconds or max(
             30.0, 4.0 * config.response_timeout_seconds
@@ -161,20 +209,37 @@ class Run:
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
 
+    def _transition(
+        self,
+        rec: RequestRecord,
+        status: str,
+        *,
+        latency_ms: float | None = None,
+        wait_ms: float | None = None,
+    ) -> None:
+        """在同一把锁内切换状态并更新计数/时延统计，使汇总内部一致。"""
+        with self._lock:
+            before = rec.status
+            rec.status = status
+            self._counts[before] = self._counts.get(before, 0) - 1
+            self._counts[status] = self._counts.get(status, 0) + 1
+            if latency_ms is not None:
+                self._latency.add(latency_ms)
+            if wait_ms is not None:
+                self._wait.add(wait_ms)
+
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
-        self.started_at = _utcnow()
-        self._start_mono = loop.time()
-        # 按固定间隔排出全部计划时刻
-        self.records = [
-            RequestRecord(
-                seq=i,
-                planned_offset=i * self.interval,
-                planned_at=self.started_at + timedelta(seconds=i * self.interval),
-                planned_mono=self._start_mono + i * self.interval,
-            )
-            for i in range(self.planned_count)
-        ]
+        start_wall = _utcnow()
+        start_mono = loop.time()
+        # 把发起时排定的相对时刻换成实际起点对应的单调钟/墙钟时刻；
+        # 排定数量与计划时刻节奏保持不变（开环）。
+        with self._lock:
+            self.started_at = start_wall
+            self._start_mono = start_mono
+            for rec in self.records:
+                rec.planned_at = start_wall + timedelta(seconds=rec.planned_offset)
+                rec.planned_mono = start_mono + rec.planned_offset
         in_flight: set[asyncio.Task] = set()
         try:
             for rec in self.records:
@@ -187,50 +252,61 @@ class Run:
                     in_flight.add(task)
                     task.add_done_callback(in_flight.discard)
                 else:
-                    rec.status = "missed"
+                    self._transition(rec, "missed")
         finally:
             self.scheduler_done = True
         # 等所有已发请求彻底结束（含超时后仍在进行的 HTTP 调用）
         if in_flight:
             await asyncio.gather(*in_flight, return_exceptions=True)
-        self.finished_at = _utcnow()
-        self.state = "finished"
+        with self._lock:
+            self.finished_at = _utcnow()
+            self.state = "finished"
         await self._client.aclose()
 
     async def _take_slot(self, rec: RequestRecord) -> bool:
         """到点抢名额：有空位就发；满了按策略跳过或在本间隔内等空位。"""
-        if self.slots.try_acquire_now():
-            return True
-        if self.config.on_full == OnFullPolicy.skip:
-            return False
-        loop = asyncio.get_running_loop()
-        deadline = rec.planned_mono + self.interval  # 只在本间隔内等
-        return await self.slots.acquire_within(deadline - loop.time())
+        acquired = self.slots.try_acquire_now()
+        if not acquired and self.config.on_full == OnFullPolicy.wait:
+            loop = asyncio.get_running_loop()
+            deadline = rec.planned_mono + self.interval  # 只在本间隔内等
+            acquired = await self.slots.acquire_within(deadline - loop.time())
+        if acquired:
+            # 在名额到手时记录在途峰值，避免实发前已有人归还导致低估
+            with self._lock:
+                if self.slots.in_use > self._peak_in_flight:
+                    self._peak_in_flight = self.slots.in_use
+        return acquired
 
     async def _execute(self, rec: RequestRecord) -> None:
         loop = asyncio.get_running_loop()
         send_mono = loop.time()
-        rec.status = "in_flight"
-        rec.actual_send_offset = send_mono - self._start_mono
-        rec.actual_send_at = self.started_at + timedelta(seconds=rec.actual_send_offset)
-        rec.wait_before_send_ms = max(0.0, (send_mono - rec.planned_mono) * 1000.0)
+        send_offset = send_mono - self._start_mono
+        wait_ms = max(0.0, (send_mono - rec.planned_mono) * 1000.0)
+        with self._lock:
+            rec.actual_send_offset = send_offset
+            rec.actual_send_at = self.started_at + timedelta(seconds=send_offset)
+            rec.wait_before_send_ms = wait_ms
+            # 实发即转入 in_flight；发前等待只对真正发出的请求统计
+            self._transition(rec, "in_flight", wait_ms=wait_ms)
         http_task = asyncio.create_task(self._do_http())
         done, _ = await asyncio.wait(
             {http_task}, timeout=self.config.response_timeout_seconds
         )
         if http_task in done:
-            # 时限内收完响应，归还名额
-            self._apply(rec, http_task.result())
+            # 时限内收完响应：只有按时的响应才计入响应耗时，再归还名额
+            outcome = http_task.result()
+            self._apply(rec, outcome)
             await self.slots.release()
             return
         # 到时未收完：记超时；HTTP 调用继续，结束才归还名额，迟到响应仍算超时
-        rec.status = "timeout"
+        self._transition(rec, "timeout")
         try:
             outcome = await http_task
-            rec.late_response_received = outcome.ok
-            rec.late_response_latency_ms = outcome.latency_ms
-            rec.late_status_code = outcome.status_code
-            rec.late_error = outcome.error
+            with self._lock:
+                rec.late_response_received = outcome.ok
+                rec.late_response_latency_ms = outcome.latency_ms
+                rec.late_status_code = outcome.status_code
+                rec.late_error = outcome.error
         finally:
             await self.slots.release()
 
@@ -251,46 +327,44 @@ class Run:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-    @staticmethod
-    def _apply(rec: RequestRecord, outcome: HttpOutcome) -> None:
-        rec.response_latency_ms = outcome.latency_ms
-        if outcome.ok:
-            rec.status = "success"
-            rec.status_code = outcome.status_code
-        else:
-            rec.status = "error"
-            rec.error = outcome.error
+    def _apply(self, rec: RequestRecord, outcome: HttpOutcome) -> None:
+        with self._lock:
+            rec.response_latency_ms = outcome.latency_ms
+            if outcome.ok:
+                rec.status_code = outcome.status_code
+                self._transition(rec, "success", latency_ms=outcome.latency_ms)
+            else:
+                rec.error = outcome.error
+                self._transition(rec, "error")
+
+    def _summary_locked(self) -> tuple[dict, datetime]:
+        """调用方需持有 self._lock；在同一时点截取计数与时延统计。"""
+        counts = dict(self._counts)
+        sent = counts["in_flight"] + counts["success"] + counts["timeout"] + counts["error"]
+        sampled_at = _utcnow()
+        summary = {
+            "planned": self.planned_count,
+            "sent": sent,
+            "missed": counts["missed"],
+            "timeout": counts["timeout"],
+            "success": counts["success"],
+            "error": counts["error"],
+            "in_flight": counts["in_flight"],
+            "pending": counts["pending"],
+            "peak_in_flight": self._peak_in_flight,
+            "response_latency_ms": self._latency.snapshot(),
+            "wait_before_send_ms": self._wait.snapshot(),
+        }
+        return summary, sampled_at
 
     def summary(self) -> dict:
-        counts: dict[str, int] = {}
-        for rec in self.records:
-            counts[rec.status] = counts.get(rec.status, 0) + 1
-        sent = sum(counts.get(s, 0) for s in ("in_flight", "success", "timeout", "error"))
-        latencies = [
-            rec.response_latency_ms
-            for rec in self.records
-            if rec.status == "success" and rec.response_latency_ms is not None
-        ]
-        waits = [
-            rec.wait_before_send_ms
-            for rec in self.records
-            if rec.wait_before_send_ms is not None
-        ]
-        return {
-            "planned": len(self.records),
-            "sent": sent,
-            "missed": counts.get("missed", 0),
-            "timeout": counts.get("timeout", 0),
-            "success": counts.get("success", 0),
-            "error": counts.get("error", 0),
-            "in_flight": counts.get("in_flight", 0),
-            "pending": counts.get("pending", 0),
-            "peak_in_flight": self.slots.peak,
-            "response_latency_ms": _stats(latencies),
-            "wait_before_send_ms": _stats(waits),
-        }
+        """汇总读取 O(1)，耗时与明细条数无关。"""
+        with self._lock:
+            summary, sampled_at = self._summary_locked()
+            summary["sampled_at"] = sampled_at.isoformat()
+            return summary
 
-    def brief(self) -> dict:
+    def _brief_locked(self) -> dict:
         return {
             "id": self.id,
             "state": self.state,
@@ -303,7 +377,16 @@ class Run:
             "config": self.config.model_dump(),
         }
 
+    def brief(self) -> dict:
+        with self._lock:
+            return self._brief_locked()
+
     def report(self) -> dict:
-        rep = self.brief()
-        rep["summary"] = self.summary()
+        # 运行状态、计数与时延统计在同一把锁、同一时点取值
+        with self._lock:
+            rep = self._brief_locked()
+            summary, sampled_at = self._summary_locked()
+            summary["sampled_at"] = sampled_at.isoformat()
+            rep["summary"] = summary
+            rep["sampled_at"] = sampled_at.isoformat()
         return rep

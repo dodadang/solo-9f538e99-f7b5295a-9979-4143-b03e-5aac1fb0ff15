@@ -46,7 +46,10 @@ def healthz() -> dict:
 
 @app.post("/runs", status_code=201)
 async def create_run(config: RunConfig) -> dict:
-    """发起一次压测，立即返回 run id 与计划数，后台按固定间隔实发。"""
+    """发起一次压测，立即返回 run id 与计划数，后台按固定间隔实发。
+
+    回执与后续查询同源：planned 在发起时即固定，尚未到点的计划计入 pending。
+    """
     run = Run(config)
     RUNS[run.id] = run
     run.start()
@@ -55,7 +58,9 @@ async def create_run(config: RunConfig) -> dict:
 
 @app.get("/runs")
 def list_runs() -> list[dict]:
-    return [run.report() for run in RUNS.values()]
+    # 先取快照再逐个汇总，避免与新建轮次并发改动字典；
+    # 每个 run 的汇总都是同一时点的完整快照（状态/计数/时延一致）。
+    return [run.report() for run in list(RUNS.values())]
 
 
 @app.get("/runs/{run_id}")
@@ -67,4 +72,6 @@ def get_run(run_id: str) -> dict:
 @app.get("/runs/{run_id}/requests")
 def get_run_requests(run_id: str) -> list[dict]:
     """按计划时刻（seq）列出各次结果：状态、实发时刻、发前等待、响应耗时等。"""
-    return [rec.to_dict() for rec in _get_run(run_id).records]
+    run = _get_run(run_id)
+    with run._lock:
+        return [rec.to_dict() for rec in run.records]

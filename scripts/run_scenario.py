@@ -65,10 +65,14 @@ def main() -> None:
 
     reqs = get(f"/runs/{run_id}/requests")
     s = report["summary"]
-    assert s["planned"] == s["sent"] + s["missed"] + s["pending"], "planned != sent + missed"
+    assert s["planned"] == s["sent"] + s["missed"] + s["pending"], "planned != sent + missed + pending"
     assert s["sent"] == s["success"] + s["timeout"] + s["error"] + s["in_flight"]
     assert s["peak_in_flight"] <= max_in_flight, "在途峰值超过上限!"
-    print("核对: planned == sent + missed ✓  peak_in_flight <= 上限 ✓")
+    assert len(reqs) == s["planned"], "明细条数 != planned"
+    lat = s["response_latency_ms"]
+    if lat:
+        assert lat["count"] == s["success"], "响应耗时样本数 != 成功数"
+    print("核对: planned == sent + missed + pending ✓  peak_in_flight <= 上限 ✓")
 
     print("\n== 明细抽样（前 3 条 + 后 3 条） ==")
     for rec in reqs[:3] + reqs[-3:]:
